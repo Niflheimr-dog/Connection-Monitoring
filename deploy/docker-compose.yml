@@ -45,7 +45,7 @@ services:
   grafana:
     image: grafana/grafana:12.4.16
     container_name: net-grafana
-    mem_limit: 4g
+    mem_limit: 8g
     restart: unless-stopped
 
     ports:
