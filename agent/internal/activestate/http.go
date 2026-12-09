@@ -1,11 +1,13 @@
 package activestate
 
 import (
+	"compress/gzip"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"net-monitor-agent/internal/hostinventory"
@@ -60,8 +62,18 @@ func NewHTTPHandler(store *Store, token string) (http.Handler, error) {
 	})
 
 	// List current active connections.
+	// ?host=<name> filters server-side so single-host responses stay small;
+	// empty or "All" (Grafana's default variable value) returns everything.
 	mux.HandleFunc("GET /api/v1/connections", func(w http.ResponseWriter, r *http.Request) {
-		connections := store.ListFresh(90 * time.Second)
+		host := r.URL.Query().Get("host")
+
+		var connections []Connection
+
+		if host != "" && host != "All" {
+			connections = store.ListFreshHost(host, 90*time.Second)
+		} else {
+			connections = store.ListFresh(90 * time.Second)
+		}
 
 		if connections == nil {
 			connections = []Connection{}
@@ -158,5 +170,48 @@ func NewHTTPHandler(store *Store, token string) (http.Handler, error) {
 		mux.ServeHTTP(w, r)
 	})
 
-	return authorized, nil
+	return withGzip(authorized), nil
+}
+
+// gzipWriter compresses the response body and keeps Content-Encoding
+// consistent with whatever status the inner handler produces.
+type gzipWriter struct {
+	http.ResponseWriter
+	gz    *gzip.Writer
+	wrote bool
+}
+
+func (g *gzipWriter) WriteHeader(code int) {
+	if !g.wrote {
+		g.wrote = true
+		g.Header().Set("Content-Encoding", "gzip")
+		g.Header().Del("Content-Length")
+	}
+
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipWriter) Write(p []byte) (int, error) {
+	if !g.wrote {
+		g.WriteHeader(http.StatusOK)
+	}
+
+	return g.gz.Write(p)
+}
+
+// withGzip compresses GET responses for clients that advertise gzip support.
+// The /connections payload shrinks ~20x, which keeps Grafana's infinity
+// plugin from ballooning on large fleets.
+func withGzip(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		gz := gzip.NewWriter(w)
+		defer gz.Close()
+
+		next.ServeHTTP(&gzipWriter{ResponseWriter: w, gz: gz}, r)
+	})
 }

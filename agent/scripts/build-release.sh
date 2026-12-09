@@ -4,7 +4,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-VERSION="v0.7.1"
+VERSION="v0.7.2"
 BPF_SOURCE="internal/ebpf/tcp_unified.bpf.o"
 BPF_EMBED="internal/bpfobject/tcp_unified.bpf.o"
 OUTPUT="dist/monitor-agent-${VERSION}-linux-amd64"

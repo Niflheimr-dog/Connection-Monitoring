@@ -300,3 +300,31 @@ func (s *Store) ListFresh(maxAge time.Duration) []Connection {
 
 	return result
 }
+
+// ListFreshHost returns the fresh connections of a single host without
+// copying the rest of the fleet — the server-side ?host= filter path.
+func (s *Store) ListFreshHost(hostname string, maxAge time.Duration) []Connection {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	last, ok := s.lastSync[hostname]
+	if !ok || time.Since(last) > maxAge {
+		return []Connection{}
+	}
+
+	connections, ok := s.hosts[hostname]
+	if !ok {
+		return []Connection{}
+	}
+
+	result := make([]Connection, 0, len(connections))
+	for _, c := range connections {
+		result = append(result, c)
+	}
+
+	sort.Slice(result, func(i, j int) bool {
+		return result[i].ID < result[j].ID
+	})
+
+	return result
+}

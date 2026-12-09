@@ -2,6 +2,7 @@ package activestate
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -257,5 +258,136 @@ func TestHTTPStaleConnections(t *testing.T) {
 
 	if len(statuses) != 1 || !statuses[0].Stale {
 		t.Fatal("host must be marked stale")
+	}
+}
+
+func TestConnectionsHostFilter(t *testing.T) {
+	store := New()
+
+	handler, err := NewHTTPHandler(store, "test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first := Connection{ID: "c1", Hostname: "alpha", State: "ESTABLISHED"}
+	second := Connection{ID: "c2", Hostname: "beta", State: "ESTABLISHED"}
+
+	if err := store.Reconcile("alpha", []Connection{first}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Reconcile("beta", []Connection{second}); err != nil {
+		t.Fatal(err)
+	}
+
+	list := func(query string) int {
+		req := httptest.NewRequest("GET", "/api/v1/connections"+query, nil)
+		req.Header.Set("Authorization", "Bearer test-secret")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+
+		var result struct {
+			Count int `json:"count"`
+		}
+
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+
+		return result.Count
+	}
+
+	if got := list("?host=alpha"); got != 1 {
+		t.Fatalf("alpha: expected 1 connection, got %d", got)
+	}
+
+	if got := list("?host=beta"); got != 1 {
+		t.Fatalf("beta: expected 1 connection, got %d", got)
+	}
+
+	if got := list("?host=nobody"); got != 0 {
+		t.Fatalf("nobody: expected 0 connections, got %d", got)
+	}
+
+	if got := list("?host=All"); got != 2 {
+		t.Fatalf("All: expected 2 connections, got %d", got)
+	}
+
+	if got := list(""); got != 2 {
+		t.Fatalf("no filter: expected 2 connections, got %d", got)
+	}
+}
+
+func TestGzipResponse(t *testing.T) {
+	store := New()
+
+	handler, err := NewHTTPHandler(store, "test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Reconcile("alpha", []Connection{{ID: "c1", Hostname: "alpha", State: "ESTABLISHED"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest("GET", "/api/v1/connections", nil)
+	req.Header.Set("Authorization", "Bearer test-secret")
+	req.Header.Set("Accept-Encoding", "gzip")
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected Content-Encoding gzip, got %q", rec.Header().Get("Content-Encoding"))
+	}
+
+	zr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+
+	var result struct {
+		Count int `json:"count"`
+	}
+
+	if err := json.NewDecoder(zr).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+
+	if result.Count != 1 {
+		t.Fatalf("expected 1 connection in gzipped body, got %d", result.Count)
+	}
+
+	// Клиент без gzip получает несжатый ответ как раньше.
+	plain := httptest.NewRequest("GET", "/api/v1/connections", nil)
+	plain.Header.Set("Authorization", "Bearer test-secret")
+
+	plainRec := httptest.NewRecorder()
+	handler.ServeHTTP(plainRec, plain)
+
+	if plainRec.Header().Get("Content-Encoding") != "" {
+		t.Fatal("plain client must not receive Content-Encoding")
+	}
+
+	var plainResult struct {
+		Count int `json:"count"`
+	}
+
+	if err := json.Unmarshal(plainRec.Body.Bytes(), &plainResult); err != nil {
+		t.Fatal(err)
+	}
+
+	if plainResult.Count != 1 {
+		t.Fatalf("expected 1 connection in plain body, got %d", plainResult.Count)
 	}
 }

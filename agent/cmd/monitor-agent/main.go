@@ -22,6 +22,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
+	"github.com/cilium/ebpf/rlimit"
 )
 
 const (
@@ -215,6 +216,11 @@ func runEBPF(
 	hostname string,
 	push func(exporter.Event),
 ) error {
+	// Kernels < 5.11 charge BPF memory to RLIMIT_MEMLOCK instead of memcg;
+	// the stock limit is too small for our maps. No-op on newer kernels.
+	if err := rlimit.RemoveMemlock(); err != nil {
+		log.Printf("[EBPF] MEMLOCK rlimit not lifted: %v (harmless on kernels >= 5.11)", err)
+	}
 
 	spec, err := bpfobject.LoadSpec()
 	if err != nil {
