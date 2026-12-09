@@ -80,7 +80,10 @@ struct {
 
 static __always_inline void capture_identity(struct owner_info *owner)
 {
-    struct task_struct *task = (void *)bpf_get_current_task_btf();
+    /* bpf_get_current_task (helper #35) instead of bpf_get_current_task_btf
+     * (#158, kernel 5.11+): all field access below goes through BPF_CORE_READ,
+     * which works with a plain pointer — keeps 5.4/5.10-era kernels loadable. */
+    struct task_struct *task = (void *)bpf_get_current_task();
     __u32 value;
 
     owner->uid = (__u32)-1;

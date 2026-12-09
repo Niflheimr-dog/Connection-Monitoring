@@ -69,6 +69,9 @@ type TCPEvent struct {
 	OwnerAuditSessionID uint32
 }
 
+// version is injected at build time via -ldflags "-X main.version=...".
+var version = "dev"
+
 var states = map[uint32]string{
 	1:  "ESTABLISHED",
 	2:  "SYN_SENT",
@@ -189,7 +192,7 @@ func main() {
 		<-snapshotDone
 	}()
 
-	log.Println("[AGENT] Network Monitor Agent v0.7.1")
+	log.Println("[AGENT] Network Monitor Agent", version)
 	log.Println("[SNAPSHOT] INET_DIAG monitoring started")
 
 	err = runEBPF(ctx, hostname, func(event exporter.Event) {

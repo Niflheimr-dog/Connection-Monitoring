@@ -43,7 +43,7 @@ echo "[4/6] Building static binary"
 
 go build \
     -trimpath \
-    -ldflags="-s -w" \
+    -ldflags="-s -w -X main.version=${VERSION}" \
     -o "$OUTPUT" \
     ./cmd/monitor-agent
 
