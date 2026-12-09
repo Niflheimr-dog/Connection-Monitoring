@@ -1296,7 +1296,7 @@
           },
           "direction": "backward",
           "editorMode": "code",
-          "expr": "{service_name=\"net-monitor-agent\"}\n| host_name=~`^${hostname:regex}$`\n| process_name=~`^${process:regex}$`\n| process_user=~`^${process_user:regex}$`\n| login_user=~`^${login_user:regex}$`",
+          "expr": "{service_name=\"net-monitor-agent\", host_name=~`^${hostname:regex}$`}\n| process_name=~`^${process:regex}$`\n| process_user=~`^${process_user:regex}$`\n| login_user=~`^${login_user:regex}$`",
           "queryType": "range",
           "refId": "A"
         }
