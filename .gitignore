@@ -1,0 +1,22 @@
+# Секреты — никогда в гит
+*.env
+!*.env.example
+agent.env
+active-state.env
+
+# Сборочные артефакты
+agent/dist/
+agent/bin/
+**/__pycache__/
+*.pyc
+
+# Дев-мусор
+*.bak
+*.bak-*
+*.orig
+*.pre-*
+*.tar.gz
+*.patch
+
+# Локальные отчёты
+reports/

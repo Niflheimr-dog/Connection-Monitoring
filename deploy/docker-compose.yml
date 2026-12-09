@@ -1,0 +1,102 @@
+services:
+  loki:
+    image: grafana/loki:3.5.0
+    container_name: net-loki
+    mem_limit: 10g
+    restart: unless-stopped
+
+    command:
+      - -config.file=/etc/loki/config.yaml
+
+    ports:
+      - "127.0.0.1:3100:3100"
+
+    volumes:
+      - ./loki/config.yaml:/etc/loki/config.yaml:ro
+      - loki-data:/loki
+
+    networks:
+      - monitoring
+
+  alloy:
+    image: grafana/alloy:v1.12.0
+    container_name: net-alloy
+    mem_limit: 8g
+    restart: unless-stopped
+
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --server.http.listen-addr=0.0.0.0:12345
+
+    ports:
+      - "4318:4318"              # OTLP — сюда шлют события агенты
+      - "127.0.0.1:12345:12345"  # метрики alloy — только локально
+
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+
+    depends_on:
+      - loki
+
+    networks:
+      - monitoring
+
+  grafana:
+    image: grafana/grafana:12.4.16
+    container_name: net-grafana
+    mem_limit: 4g
+    restart: unless-stopped
+
+    ports:
+      - "3000:3000"
+
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+
+    volumes:
+      - grafana-data:/var/lib/grafana
+
+    depends_on:
+      - loki
+
+    networks:
+      - monitoring
+
+
+  active-state:
+    image: net-active-state:dev
+    container_name: net-active-state
+    restart: unless-stopped
+
+    env_file:
+      - ./active-state/active-state.env
+
+    environment:
+      ACTIVE_STATE_LISTEN: "0.0.0.0:8085"
+
+    ports:
+      - "8085:8085"
+
+    read_only: true
+
+    security_opt:
+      - no-new-privileges:true
+
+    cap_drop:
+      - ALL
+
+    mem_limit: 1g
+
+    networks:
+      - monitoring
+
+networks:
+  monitoring:
+    driver: bridge
+
+volumes:
+  loki-data:
+  grafana-data:

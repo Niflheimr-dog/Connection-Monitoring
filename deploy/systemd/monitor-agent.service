@@ -1,0 +1,15 @@
+[Unit]
+Description=Network Monitor Agent (net-monitor)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/opt/net-monitor/monitor-agent
+Environment=OTLP_LOGS_URL=http://192.0.2.10:4318/v1/logs
+EnvironmentFile=/etc/net-monitor/agent.env
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

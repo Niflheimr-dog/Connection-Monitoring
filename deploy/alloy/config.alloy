@@ -1,0 +1,31 @@
+logging {
+  level = "info"
+}
+
+otelcol.receiver.otlp "network_events" {
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+
+  output {
+    logs = [otelcol.processor.batch.network_events.input]
+  }
+}
+
+otelcol.processor.batch "network_events" {
+  output {
+    logs = [otelcol.exporter.otlphttp.network_events.input]
+  }
+}
+
+otelcol.exporter.otlphttp "network_events" {
+  client {
+    endpoint = "http://loki:3100/otlp"
+  }
+
+  sending_queue {
+    enabled       = true
+    num_consumers = 30
+    queue_size    = 3000
+  }
+}

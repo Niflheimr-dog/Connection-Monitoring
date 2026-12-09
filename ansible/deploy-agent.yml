@@ -1,0 +1,315 @@
+---
+# Деплой net-monitor agent на хосты без удалённого Python (raw + scp с контроллера).
+#
+# Запуск (из корня репо; ansible требует LC_ALL=C.UTF-8):
+#   ansible-playbook -i inventory.ini playbook/deploy-agent.yml -e ansible_become_pass=...       # вся test_network
+#   ansible-playbook -i inventory.ini playbook/deploy-agent.yml -e ansible_become_pass=... \
+#       --limit localhost,192.0.2.20,192.0.2.76,192.0.2.71                          # пилотная тройка
+# ВАЖНО: при --limit всегда добавляй localhost — первая и третья пьесы играются на контроллере.
+#   ansible-playbook -i inventory.ini playbook/deploy-agent.yml -e ansible_become_pass=... -e target_group=servers
+#
+# sudo на хостах парольный (deploy). Прогон требует -e ansible_become_pass=...
+# (нужен и для хостов, и для забора agent.env с источника). Пароль кратковременно
+# виден в argv процессов на контроллере: не транслировать запуск при посторонних.
+#
+# Источник: релиз на collector (dist/monitor-agent-vX.Y.Z-linux-amd64 + .sha256),
+# по умолчанию берётся СВЕЖИЙ релиз. Опции:
+#   -e agent_version=v0.7.0                              # зафиксировать версию
+#   -e agent_source_host=192.0.2.10                      # другой источник
+#   -e agent_source_dir=/opt/net-monitor/agent/dist
+#   -e agent_otlp_url=http://192.0.2.10:4318/v1/logs     # OTLP-эндпоинт в юнит
+#
+# Идемпотентность: до передачи сравниваются sha256 бинаря и юнита; при совпадении
+# ничего не перезапускается (только убеждаемся, что сервис активен).
+# Ставит: /opt/net-monitor/monitor-agent + /etc/systemd/system/monitor-agent.service
+# + /etc/net-monitor/agent.env (OTLP_LOGS_URL, ACTIVE_STATE_URL, ACTIVE_STATE_TOKEN).
+# agent.env забирается с источника ЧЕРЕЗ SUDO — прогон требует -e ansible_become_pass
+# (с --ask-become-pass забор env упадёт: пароль из промпта недоступен как переменная).
+# Токен не печатается (no_log). Передача вне /tmp: scp 0600 в home пользователя,
+# sha-проверка, установка 0600 root:root, каталог /etc/net-monitor 0750.
+# Порядок установки: env → бинарь → юнит → рестарт. Ротация токена без смены
+# бинаря/юнита тоже триггерит рестарт (NEED_ENV).
+# SELinux: скрипт установки чинит владельца (root:root) и контексты (restorecon) —
+# работает на Enforcing-альмах (кейс .236), на убунтах безвредный no-op.
+#
+# Отчёт: playbook/reports/deploy-agent-<группа>.txt (host | status | service).
+# Откат на хосте: systemctl disable --now monitor-agent;
+#   rm -f /etc/systemd/system/monitor-agent.service /opt/net-monitor/monitor-agent;
+#   systemctl daemon-reload
+
+- name: Подготовка — забрать релиз с collector и отрендерить юнит
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    source_host: "{{ agent_source_host | default('192.0.2.10') }}"
+    source_user: "{{ agent_source_user | default('deploy') }}"
+    source_dir: "{{ agent_source_dir | default('/opt/net-monitor/agent/dist') }}"
+    env_source_path: "{{ agent_env_source_path | default('/root/net-monitor-deploy/agent.env') }}"
+    pinned_version: "{{ agent_version | default('') }}"
+    otlp_url: "{{ agent_otlp_url | default('http://192.0.2.10:4318/v1/logs') }}"
+    install_dir: /opt/net-monitor
+    service_name: monitor-agent
+    ssh_opts: "-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5"
+    staging_dir: "{{ playbook_dir }}/dist-staging"
+    unit_content: |
+      [Unit]
+      Description=Network Monitor Agent (net-monitor)
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      ExecStart={{ install_dir }}/monitor-agent
+      Environment=OTLP_LOGS_URL={{ otlp_url }}
+      EnvironmentFile=/etc/net-monitor/agent.env
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+  tasks:
+    - name: Создать staging-каталог
+      ansible.builtin.file:
+        path: "{{ staging_dir }}"
+        state: directory
+        mode: '0750'
+
+    - name: Найти релиз на источнике (свежий, если версия не зафиксирована)
+      ansible.builtin.command: "ssh {{ ssh_opts }} {{ source_user }}@{{ source_host }} 'ls -1t {{ source_dir }}/monitor-agent-{{ pinned_version if pinned_version else 'v*' }}-linux-amd64 2>/dev/null | head -1'"
+      register: resolve_result
+      changed_when: false
+
+    - name: Релиз должен найтись
+      ansible.builtin.assert:
+        that:
+          - "resolve_result.stdout | default('') | trim is match('.*/monitor-agent-v[0-9][0-9.]*-linux-amd64$')"
+        fail_msg: "На {{ source_host }}:{{ source_dir }} не нашлось релиза monitor-agent-v*-linux-amd64"
+
+    - name: Запомнить путь, версию и параметры деплоя
+      ansible.builtin.set_fact:
+        agent_source_path: "{{ resolve_result.stdout | trim }}"
+        agent_version: "{{ resolve_result.stdout | trim | basename | regex_replace('^monitor-agent-(.*)-linux-amd64$', '\\1') }}"
+        staging_dir: "{{ staging_dir }}"
+        install_dir: "{{ install_dir }}"
+        service_name: "{{ service_name }}"
+        otlp_url: "{{ otlp_url }}"
+
+    - name: Забрать бинарь в staging
+      ansible.builtin.shell: "ssh {{ ssh_opts }} {{ source_user }}@{{ source_host }} 'cat {{ agent_source_path }}' > {{ staging_dir }}/monitor-agent"
+
+    - name: Забрать контрольную сумму релиза
+      ansible.builtin.command: "ssh {{ ssh_opts }} {{ source_user }}@{{ source_host }} 'cat {{ agent_source_path }}.sha256'"
+      register: sha_source
+      changed_when: false
+
+    - name: Запомнить ожидаемую сумму
+      ansible.builtin.set_fact:
+        agent_sha: "{{ sha_source.stdout.split()[0] }}"
+
+    - name: Посчитать локальную сумму бинаря
+      ansible.builtin.command: "sha256sum {{ staging_dir }}/monitor-agent"
+      register: local_sha
+      changed_when: false
+
+    - name: Сумма бинаря должна совпасть с релизной
+      ansible.builtin.assert:
+        that:
+          - "local_sha.stdout.split()[0] == agent_sha"
+        fail_msg: "sha256 стейджинга не совпал с релизной контрольной суммой"
+
+    - name: Забрать agent.env с источника (sudo, токен не печатается)
+      ansible.builtin.shell: "ssh {{ ssh_opts }} {{ source_user }}@{{ source_host }} \"echo '{{ ansible_become_pass }}' | sudo -S -p '' cat {{ env_source_path }}\" > {{ staging_dir }}/agent.env"
+      no_log: true
+
+    - name: Права стейджинга agent.env — 0600
+      ansible.builtin.file:
+        path: "{{ staging_dir }}/agent.env"
+        mode: "0600"
+
+    - name: Забрать контрольную сумму agent.env с источника
+      ansible.builtin.command: "ssh {{ ssh_opts }} {{ source_user }}@{{ source_host }} \"echo '{{ ansible_become_pass }}' | sudo -S -p '' sha256sum {{ env_source_path }}\""
+      register: env_sha_source
+      changed_when: false
+      no_log: true
+
+    - name: Посчитать локальную сумму agent.env
+      ansible.builtin.command: "sha256sum {{ staging_dir }}/agent.env"
+      register: env_sha_local
+      changed_when: false
+
+    - name: Сумма agent.env должна совпасть с источником
+      ansible.builtin.assert:
+        that:
+          - "env_sha_local.stdout.split()[0] == env_sha_source.stdout.split()[0]"
+        fail_msg: "sha256 agent.env в стейджинге не совпала с источником"
+
+    - name: Запомнить сумму agent.env
+      ansible.builtin.set_fact:
+        env_sha: "{{ env_sha_local.stdout.split()[0] }}"
+
+    - name: Отрендерить systemd-юнит в staging
+      ansible.builtin.copy:
+        dest: "{{ staging_dir }}/monitor-agent.service"
+        mode: '0644'
+        content: "{{ unit_content }}"
+
+    - name: Посчитать сумму юнита
+      ansible.builtin.command: "sha256sum {{ staging_dir }}/monitor-agent.service"
+      register: unit_sha_result
+      changed_when: false
+
+    - name: Запомнить сумму юнита
+      ansible.builtin.set_fact:
+        unit_sha: "{{ unit_sha_result.stdout.split()[0] }}"
+
+- name: Деплой агента на хосты
+  hosts: "{{ target_group | default('test_network') }}"
+  gather_facts: false
+  become: true
+  vars:
+    agent_sha: "{{ hostvars['localhost']['agent_sha'] }}"
+    unit_sha: "{{ hostvars['localhost']['unit_sha'] }}"
+    env_sha: "{{ hostvars['localhost']['env_sha'] }}"
+    staging_dir: "{{ hostvars['localhost']['staging_dir'] }}"
+    install_dir: "{{ hostvars['localhost']['install_dir'] }}"
+    service_name: "{{ hostvars['localhost']['service_name'] }}"
+    ssh_opts: "-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5"
+  tasks:
+    - name: Запомнить фактический список хостов прогона (учитывает --limit)
+      ansible.builtin.set_fact:
+        run_hosts: "{{ ansible_play_hosts_all }}"
+      run_once: true
+      delegate_to: localhost
+      delegate_facts: true
+      become: false
+
+    - name: Прочитать текущие суммы бинаря и юнита
+      ansible.builtin.raw: |
+        b=$(sha256sum {{ install_dir }}/monitor-agent 2>/dev/null | awk '{print $1}'); [ -n "$b" ] || b=NONE
+        u=$(sha256sum /etc/systemd/system/{{ service_name }}.service 2>/dev/null | awk '{print $1}'); [ -n "$u" ] || u=NONE
+        e=$(sha256sum /etc/net-monitor/agent.env 2>/dev/null | awk '{print $1}'); [ -n "$e" ] || e=NONE
+        echo "BINSHA=$b"
+        echo "UNITSHA=$u"
+        echo "ENVSHA=$e"
+      register: agent_state
+      changed_when: false
+      failed_when: false
+      ignore_unreachable: true
+
+    - name: Вычислить, что нужно передать
+      ansible.builtin.set_fact:
+        need_bin: "{{ 'yes' if not ((agent_state.stdout | default('')) is search('BINSHA=' ~ agent_sha)) else 'no' }}"
+        need_unit: "{{ 'yes' if not ((agent_state.stdout | default('')) is search('UNITSHA=' ~ unit_sha)) else 'no' }}"
+        need_env: "{{ 'yes' if not ((agent_state.stdout | default('')) is search('ENVSHA=' ~ env_sha)) else 'no' }}"
+
+    - name: Передать agent.env по scp (0600 в home, не в /tmp)
+      ansible.builtin.shell: >-
+        ssh {{ ssh_opts }} {{ hostvars[inventory_hostname]['ansible_user'] | default('deploy') }}@{{ hostvars[inventory_hostname]['ansible_host'] | default(inventory_hostname) }} 'rm -f ~/agent.env.staging && umask 077 && touch ~/agent.env.staging'
+        && scp {{ ssh_opts }} {{ staging_dir }}/agent.env {{ hostvars[inventory_hostname]['ansible_user'] | default('deploy') }}@{{ hostvars[inventory_hostname]['ansible_host'] | default(inventory_hostname) }}:agent.env.staging
+      delegate_to: localhost
+      become: false
+      when: "need_env == 'yes'"
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Передать бинарь по scp
+      ansible.builtin.command: "scp {{ ssh_opts }} {{ staging_dir }}/monitor-agent {{ hostvars[inventory_hostname]['ansible_user'] | default('deploy') }}@{{ hostvars[inventory_hostname]['ansible_host'] | default(inventory_hostname) }}:/tmp/monitor-agent.staging"
+      delegate_to: localhost
+      become: false
+      when: "need_bin == 'yes'"
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Передать systemd-юнит по scp
+      ansible.builtin.command: "scp {{ ssh_opts }} {{ staging_dir }}/monitor-agent.service {{ hostvars[inventory_hostname]['ansible_user'] | default('deploy') }}@{{ hostvars[inventory_hostname]['ansible_host'] | default(inventory_hostname) }}:/tmp/monitor-agent.service.staging"
+      delegate_to: localhost
+      become: false
+      when: "need_unit == 'yes'"
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Установить бинарь и юнит, включить и запустить сервис
+      ansible.builtin.raw: |
+        set -eu
+        NEED_BIN={{ '1' if need_bin == 'yes' else '0' }}
+        NEED_UNIT={{ '1' if need_unit == 'yes' else '0' }}
+        NEED_ENV={{ '1' if need_env == 'yes' else '0' }}
+        if [ "$NEED_ENV" = 1 ]; then
+          ENV_STAGING=$(getent passwd "{{ hostvars[inventory_hostname]['ansible_user'] | default('deploy') }}" | cut -d: -f6)/agent.env.staging
+          e=$(sha256sum "$ENV_STAGING" 2>/dev/null | awk '{print $1}')
+          [ "$e" = "{{ env_sha }}" ] || { echo 'ERROR: sha agent.env не совпал после передачи'; rm -f "$ENV_STAGING"; exit 24; }
+          mkdir -p /etc/net-monitor
+          chmod 0750 /etc/net-monitor
+          mv "$ENV_STAGING" /etc/net-monitor/agent.env
+          chown root:root /etc/net-monitor/agent.env
+          chmod 0600 /etc/net-monitor/agent.env
+        fi
+        if [ "$NEED_BIN" = 1 ]; then
+          s=$(sha256sum /tmp/monitor-agent.staging 2>/dev/null | awk '{print $1}')
+          [ "$s" = "{{ agent_sha }}" ] || { echo 'ERROR: sha бинаря не совпал после передачи'; exit 21; }
+          mkdir -p {{ install_dir }}
+          mv /tmp/monitor-agent.staging {{ install_dir }}/monitor-agent
+          chmod 0755 {{ install_dir }}/monitor-agent
+        fi
+        if [ "$NEED_UNIT" = 1 ]; then
+          s=$(sha256sum /tmp/monitor-agent.service.staging 2>/dev/null | awk '{print $1}')
+          [ "$s" = "{{ unit_sha }}" ] || { echo 'ERROR: sha юнита не совпал после передачи'; exit 22; }
+          [ -f /etc/net-monitor/agent.env ] || { echo 'ERROR: /etc/net-monitor/agent.env отсутствует, а юнит его требует — доставь env-файл'; exit 23; }
+          mv /tmp/monitor-agent.service.staging /etc/systemd/system/{{ service_name }}.service
+          chmod 0644 /etc/systemd/system/{{ service_name }}.service
+        fi
+        # SELinux: mv тащит старые метки и владельца — чиним (no-op на убунтах без restorecon)
+        chown root:root {{ install_dir }}/monitor-agent /etc/systemd/system/{{ service_name }}.service
+        restorecon -R /etc/net-monitor {{ install_dir }} 2>/dev/null || true
+        restorecon /etc/systemd/system/{{ service_name }}.service 2>/dev/null || true
+        systemctl daemon-reload
+        systemctl enable {{ service_name }} >/dev/null 2>&1 || true
+        if [ "$NEED_BIN" = 1 ] || [ "$NEED_UNIT" = 1 ] || [ "$NEED_ENV" = 1 ]; then
+          systemctl restart {{ service_name }}
+        else
+          systemctl start {{ service_name }}
+        fi
+        echo "SVC_STATE=$(systemctl is-active {{ service_name }} 2>/dev/null || true)"
+        echo DEPLOY_OK
+      register: deploy_result
+      changed_when: "need_bin == 'yes' or need_unit == 'yes' or need_env == 'yes'"
+      failed_when: "(deploy_result.stdout | default('')) is not search('DEPLOY_OK')"
+      ignore_errors: true
+      ignore_unreachable: true
+
+- name: Отчёт по деплою
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    report_group: "{{ target_group | default('test_network') }}"
+    target_hosts: "{{ hostvars['localhost']['run_hosts'] | default(groups[report_group] | default([])) }}"
+  tasks:
+    - name: Создать каталог отчётов
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/reports"
+        state: directory
+        mode: '0750'
+
+    - name: Записать отчёт
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir }}/reports/deploy-agent-{{ report_group }}.txt"
+        mode: '0640'
+        content: |-
+          # deploy-agent: net-monitor {{ hostvars['localhost']['agent_version'] }} (host | status | service) | group={{ report_group }} | hosts={{ target_hosts | length }} | {{ lookup('pipe', 'date +%F_%T') }}
+          {% for h in target_hosts %}
+          {% set r = hostvars[h].deploy_result | default({}) %}
+          {% set st = hostvars[h].agent_state | default({}) %}
+          {% set out = r.stdout | default('') %}
+          {% set status = 'FAILED' %}
+          {% if out is search('DEPLOY_OK') %}
+          {% set status = 'UNCHANGED' %}
+          {% if r.changed | default(false) %}{% set status = 'UPDATED' %}{% endif %}
+          {% if (st.stdout | default('')) is search('BINSHA=NONE') %}{% set status = 'INSTALLED' %}{% endif %}
+          {% elif (r.unreachable | default(false)) or not out %}
+          {% set status = 'UNREACHABLE' %}
+          {% endif %}
+          {% set m = out | regex_findall('SVC_STATE=([a-z]+)') %}
+          {{ h }} | {{ status }} | {{ m[0] if m else '-' }}
+          {% endfor %}

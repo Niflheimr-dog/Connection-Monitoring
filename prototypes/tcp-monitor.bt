@@ -1,0 +1,60 @@
+#!/usr/bin/env bpftrace
+
+BEGIN
+{
+    printf("Starting TCP Network Monitor...\n");
+}
+
+kprobe:tcp_v4_connect
+{
+    @socket_pid[(uint64)arg0] = pid;
+    @socket_comm[(uint64)arg0] = comm;
+}
+
+tracepoint:sock:inet_sock_set_state
+/args->protocol == 6 && args->family == 2/
+{
+    $sock = (uint64)args->skaddr;
+
+    if (args->newstate == 1 &&
+    args->dport != 4318 &&
+    args->sport != 4318 &&
+    has_key(@socket_pid, $sock)) {
+        printf("OUTBOUND | PID=%d | PROCESS=%s | %s:%d -> %s:%d | ESTABLISHED\n",
+            @socket_pid[$sock],
+            @socket_comm[$sock],
+            ntop(args->saddr),
+            args->sport,
+            ntop(args->daddr),
+            args->dport);
+    }
+
+    if (args->newstate == 7) {
+        delete(@socket_pid, $sock);
+        delete(@socket_comm, $sock);
+    }
+}
+
+kretprobe:inet_csk_accept
+/retval != 0/
+{
+    $sk = (struct sock *)retval;
+
+    if ($sk->__sk_common.skc_family == 2 &&
+    $sk->__sk_common.skc_num != 4318 &&
+    bswap($sk->__sk_common.skc_dport) != 4318) {
+        printf("INBOUND  | PID=%d | PROCESS=%s | %s:%d -> %s:%d | ACCEPTED\n",
+            pid,
+            comm,
+            ntop($sk->__sk_common.skc_daddr),
+            bswap($sk->__sk_common.skc_dport),
+            ntop($sk->__sk_common.skc_rcv_saddr),
+            $sk->__sk_common.skc_num);
+    }
+}
+
+END
+{
+    clear(@socket_pid);
+    clear(@socket_comm);
+}

@@ -1,0 +1,91 @@
+#!/usr/bin/env bpftrace
+
+BEGIN
+{
+    printf("TCP Lifecycle Monitor v2 started...\n");
+}
+
+kprobe:tcp_v4_connect
+{
+    $sock = (uint64)arg0;
+
+    @socket_pid[$sock] = pid;
+    @socket_comm[$sock] = comm;
+}
+
+tracepoint:sock:inet_sock_set_state
+/args->protocol == 6 && args->family == 2/
+{
+    $sock = (uint64)args->skaddr;
+
+    if (args->newstate == 1 &&
+        args->oldstate == 2 &&
+        args->dport != 4318 &&
+        args->sport != 4318 &&
+        has_key(@socket_pid, $sock)) {
+
+        @socket_start[$sock] = nsecs;
+
+        printf("CONNECTED | SOCKET=%p | PID=%d | PROCESS=%s | %s:%d -> %s:%d | ESTABLISHED\n",
+            args->skaddr,
+            @socket_pid[$sock],
+            @socket_comm[$sock],
+            ntop(args->saddr),
+            args->sport,
+            ntop(args->daddr),
+            args->dport);
+    }
+
+    if (args->newstate == 7) {
+
+        if (has_key(@socket_start, $sock)) {
+            $duration_ms = (nsecs - @socket_start[$sock]) / 1000000;
+
+            printf("CLOSED | SOCKET=%p | PID=%d | PROCESS=%s | DURATION_MS=%llu | %s:%d -> %s:%d\n",
+                args->skaddr,
+                @socket_pid[$sock],
+                @socket_comm[$sock],
+                $duration_ms,
+                ntop(args->saddr),
+                args->sport,
+                ntop(args->daddr),
+                args->dport);
+        }
+
+        delete(@socket_start, $sock);
+        delete(@socket_pid, $sock);
+        delete(@socket_comm, $sock);
+    }
+}
+
+kretprobe:inet_csk_accept
+/retval != 0/
+{
+    $sk = (struct sock *)retval;
+    $sock = (uint64)retval;
+
+    if ($sk->__sk_common.skc_family == 2 &&
+        $sk->__sk_common.skc_num != 4318 &&
+        bswap($sk->__sk_common.skc_dport) != 4318) {
+
+        @socket_pid[$sock] = pid;
+        @socket_comm[$sock] = comm;
+        @socket_start[$sock] = nsecs;
+
+        printf("ACCEPTED | SOCKET=%p | PID=%d | PROCESS=%s | %s:%d -> %s:%d | ESTABLISHED\n",
+            $sk,
+            pid,
+            comm,
+            ntop($sk->__sk_common.skc_daddr),
+            bswap($sk->__sk_common.skc_dport),
+            ntop($sk->__sk_common.skc_rcv_saddr),
+            $sk->__sk_common.skc_num);
+    }
+}
+
+END
+{
+    clear(@socket_start);
+    clear(@socket_pid);
+    clear(@socket_comm);
+}
