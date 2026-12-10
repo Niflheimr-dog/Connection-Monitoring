@@ -453,10 +453,10 @@
           "global_query_id": "",
           "parser": "backend",
           "refId": "A",
-          "root_selector": "(\n    $connections := $.connections;\n\n    [{\n        \"value\": $count($connections)\n    }]\n)",
+          "root_selector": "(\n    [{\n        \"value\": $.active_connections\n    }]\n)",
           "source": "url",
           "type": "json",
-          "url": "http://active-state:8085/api/v1/connections",
+          "url": "http://active-state:8085/api/v1/stats?host=${hostname}",
           "url_options": {
             "data": "",
             "method": "GET"
@@ -537,10 +537,10 @@
           "global_query_id": "",
           "parser": "backend",
           "refId": "A",
-          "root_selector": "(\n    $connections := $.connections;\n\n    $peers := $connections[\n        $type(destination_ip) = \"string\"\n        and destination_ip != \"\"\n        and destination_ip != \"0.0.0.0\"\n        and destination_ip != \"::\"\n        and destination_ip != \"::1\"\n        and $substring(destination_ip, 0, 4) != \"127.\"\n    ].destination_ip;\n\n    [{\n        \"value\": $count(\n            $distinct($peers)\n        )\n    }]\n)",
+          "root_selector": "(\n    [{\n        \"value\": $.remote_ips\n    }]\n)",
           "source": "url",
           "type": "json",
-          "url": "http://active-state:8085/api/v1/connections",
+          "url": "http://active-state:8085/api/v1/stats?host=${hostname}",
           "url_options": {
             "data": "",
             "method": "GET"
@@ -859,10 +859,10 @@
           "global_query_id": "",
           "parser": "backend",
           "refId": "B",
-          "root_selector": "(\n    $connections := $.connections;\n\n    $valid := $connections[\n        $type(hostname) = \"string\"\n        and hostname != \"\"\n        and $type(process) = \"string\"\n        and process != \"\"\n    ];\n\n    $groups := $valid{\n        hostname: $join(\n            $sort($distinct(process)),\n            \", \"\n        )\n    };\n\n    $each($groups, function($processes, $host) {\n        {\n            \"hostname\": $host,\n            \"active_processes\": $processes\n        }\n    })\n)",
+          "root_selector": "(\n    $hosts := $type($) = \"array\" ? $ : $.hosts;\n\n    $hosts.({\n        \"hostname\": hostname,\n        \"active_processes\": active_processes\n    })\n)",
           "source": "url",
           "type": "json",
-          "url": "http://active-state:8085/api/v1/connections",
+          "url": "http://active-state:8085/api/v1/hosts",
           "url_options": {
             "data": "",
             "method": "GET"
@@ -980,7 +980,7 @@
           "root_selector": "$.connections.(\n    $merge([\n        $,\n        {\n            \"process_user\": $exists(process_user) and process_user != null and process_user != \"\"\n                ? process_user : \"Unknown\",\n\n            \"login_user\": $exists(login_user) and login_user != null and login_user != \"\"\n                ? login_user : \"Unknown\"\n        }\n    ])\n)",
           "source": "url",
           "type": "json",
-          "url": "http://active-state:8085/api/v1/connections",
+          "url": "http://active-state:8085/api/v1/connections?host=${hostname}",
           "url_options": {
             "data": "",
             "method": "GET"
@@ -1415,12 +1415,12 @@
           "infinityQuery": {
             "columns": [
               {
-                "selector": "title",
+                "selector": "value",
                 "text": "__text",
                 "type": "string"
               },
               {
-                "selector": "title",
+                "selector": "value",
                 "text": "__value",
                 "type": "string"
               }
@@ -1429,15 +1429,16 @@
             "format": "table",
             "parser": "backend",
             "refId": "variable",
-            "root_selector": "$.nodes[subTitle = \"Process\"]",
+            "root_selector": "$.values",
             "source": "url",
             "type": "json",
-            "url": "http://active-state:8085/api/v1/topology",
+            "url": "http://active-state:8085/api/v1/distinct?field=process",
             "url_options": {
               "data": "",
               "method": "GET",
               "params": []
-            }
+            },
+            "root_selectors": null
           },
           "query": "",
           "queryType": "infinity"
@@ -1533,12 +1534,12 @@
           "infinityQuery": {
             "columns": [
               {
-                "selector": "process_user",
+                "selector": "value",
                 "text": "__text",
                 "type": "string"
               },
               {
-                "selector": "process_user",
+                "selector": "value",
                 "text": "__value",
                 "type": "string"
               }
@@ -1547,14 +1548,15 @@
             "format": "table",
             "parser": "backend",
             "refId": "variable",
-            "root_selector": "$.connections[$exists(process_user) and process_user != \"\"]",
+            "root_selector": "$.values",
             "source": "url",
             "type": "json",
-            "url": "http://active-state:8085/api/v1/connections",
+            "url": "http://active-state:8085/api/v1/distinct?field=process_user",
             "url_options": {
               "data": "",
               "method": "GET"
-            }
+            },
+            "root_selectors": null
           },
           "query": "",
           "queryType": "infinity"
@@ -1584,12 +1586,12 @@
           "infinityQuery": {
             "columns": [
               {
-                "selector": "login_user",
+                "selector": "value",
                 "text": "__text",
                 "type": "string"
               },
               {
-                "selector": "login_user",
+                "selector": "value",
                 "text": "__value",
                 "type": "string"
               }
@@ -1598,14 +1600,15 @@
             "format": "table",
             "parser": "backend",
             "refId": "variable",
-            "root_selector": "$.connections[$exists(login_user) and login_user != \"\"]",
+            "root_selector": "$.values",
             "source": "url",
             "type": "json",
-            "url": "http://active-state:8085/api/v1/connections",
+            "url": "http://active-state:8085/api/v1/distinct?field=login_user",
             "url_options": {
               "data": "",
               "method": "GET"
-            }
+            },
+            "root_selectors": null
           },
           "query": "",
           "queryType": "infinity"

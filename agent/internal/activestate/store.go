@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,11 +34,40 @@ type Connection struct {
 }
 
 type HostStatus struct {
-	Hostname        string     `json:"hostname"`
+	Hostname string `json:"hostname"`
+	// ActiveProcesses is the sorted, comma-joined set of process names
+	// seen in this host's connections. Empty for stale hosts, matching
+	// the per-host process column the dashboard used to derive itself.
+	ActiveProcesses string     `json:"active_processes,omitempty"`
 	ConnectionCount int        `json:"connection_count"`
 	LastSync        *time.Time `json:"last_sync,omitempty"`
 	AgeSeconds      int64      `json:"age_seconds"`
 	Stale           bool       `json:"stale"`
+}
+
+// FleetStats summarizes fresh connections so dashboards can render
+// headline numbers without downloading the full connection list.
+type FleetStats struct {
+	Hosts             int `json:"hosts"`
+	ActiveConnections int `json:"active_connections"`
+	RemoteIPs         int `json:"remote_ips"`
+}
+
+// distinctFields maps the ?field= query parameter to a Connection field.
+var distinctFields = map[string]func(Connection) string{
+	"process":      func(c Connection) string { return c.Process },
+	"process_user": func(c Connection) string { return c.ProcessUser },
+	"login_user":   func(c Connection) string { return c.LoginUser },
+}
+
+// isRemotePeer mirrors the dashboard's peer filter: skip empty,
+// unspecified and loopback destinations.
+func isRemotePeer(ip string) bool {
+	switch ip {
+	case "", "0.0.0.0", "::", "::1":
+		return false
+	}
+	return !strings.HasPrefix(ip, "127.")
 }
 
 type Store struct {
@@ -259,6 +289,27 @@ func (s *Store) HostStatuses(maxAge time.Duration) []HostStatus {
 			status.Stale = age > maxAge
 		}
 
+		// Process names are only meaningful for hosts that still
+		// report; stale hosts keep their last counts but no detail.
+		if !status.Stale {
+			seen := make(map[string]struct{}, len(connections))
+			processes := make([]string, 0, len(connections))
+
+			for _, c := range connections {
+				if c.Process == "" {
+					continue
+				}
+				if _, ok := seen[c.Process]; ok {
+					continue
+				}
+				seen[c.Process] = struct{}{}
+				processes = append(processes, c.Process)
+			}
+
+			sort.Strings(processes)
+			status.ActiveProcesses = strings.Join(processes, ", ")
+		}
+
 		result = append(result, status)
 	}
 
@@ -327,4 +378,78 @@ func (s *Store) ListFreshHost(hostname string, maxAge time.Duration) []Connectio
 	})
 
 	return result
+}
+
+// DistinctValues returns the sorted set of non-empty values of one
+// connection field across all fresh hosts. It backs dashboard variable
+// queries so they never need the full connection list.
+func (s *Store) DistinctValues(field string, maxAge time.Duration) ([]string, error) {
+	pick, ok := distinctFields[field]
+	if !ok {
+		return nil, fmt.Errorf("unsupported field: %s", field)
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	now := time.Now()
+	seen := make(map[string]struct{})
+
+	for hostname, connections := range s.hosts {
+		last, ok := s.lastSync[hostname]
+		if !ok || now.Sub(last) > maxAge {
+			continue
+		}
+
+		for _, c := range connections {
+			if v := pick(c); v != "" {
+				seen[v] = struct{}{}
+			}
+		}
+	}
+
+	result := make([]string, 0, len(seen))
+	for v := range seen {
+		result = append(result, v)
+	}
+
+	sort.Strings(result)
+	return result, nil
+}
+
+// Stats summarizes fresh connections, optionally scoped to a single
+// host. An empty hostname covers the whole fleet. The remote-peer count
+// excludes loopback and unspecified destinations, matching the filter
+// the dashboard previously applied client-side.
+func (s *Store) Stats(hostname string, maxAge time.Duration) FleetStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	now := time.Now()
+	peers := make(map[string]struct{})
+
+	var stats FleetStats
+
+	for host, connections := range s.hosts {
+		last, ok := s.lastSync[host]
+		if !ok || now.Sub(last) > maxAge {
+			continue
+		}
+
+		if hostname != "" && host != hostname {
+			continue
+		}
+
+		stats.Hosts++
+		stats.ActiveConnections += len(connections)
+
+		for _, c := range connections {
+			if isRemotePeer(c.DestIP) {
+				peers[c.DestIP] = struct{}{}
+			}
+		}
+	}
+
+	stats.RemoteIPs = len(peers)
+	return stats
 }

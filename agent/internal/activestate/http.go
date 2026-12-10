@@ -15,6 +15,14 @@ import (
 
 const maxRequestSize = 8 << 20
 
+// fleetWide normalizes host filter values that mean "no filter".
+// "All" is Grafana's default all-option text; ".*" is the hostname
+// variable's configured allValue, which is what actually gets
+// interpolated into panel URLs when All is selected.
+func fleetWide(host string) bool {
+	return host == "" || host == "All" || host == ".*"
+}
+
 type eventRequest struct {
 	EventType  string     `json:"event_type"`
 	Connection Connection `json:"connection"`
@@ -63,16 +71,16 @@ func NewHTTPHandler(store *Store, token string) (http.Handler, error) {
 
 	// List current active connections.
 	// ?host=<name> filters server-side so single-host responses stay small;
-	// empty or "All" (Grafana's default variable value) returns everything.
+	// fleet-wide values (empty, "All", ".*") return everything.
 	mux.HandleFunc("GET /api/v1/connections", func(w http.ResponseWriter, r *http.Request) {
 		host := r.URL.Query().Get("host")
 
 		var connections []Connection
 
-		if host != "" && host != "All" {
-			connections = store.ListFreshHost(host, 90*time.Second)
-		} else {
+		if fleetWide(host) {
 			connections = store.ListFresh(90 * time.Second)
+		} else {
+			connections = store.ListFreshHost(host, 90*time.Second)
 		}
 
 		if connections == nil {
@@ -85,6 +93,47 @@ func NewHTTPHandler(store *Store, token string) (http.Handler, error) {
 			"count":       len(connections),
 			"connections": connections,
 		})
+	})
+
+	// Distinct values of one connection field: process, process_user or
+	// login_user. Powers dashboard variables with a kilobyte response
+	// instead of the full connection list.
+	mux.HandleFunc("GET /api/v1/distinct", func(w http.ResponseWriter, r *http.Request) {
+		field := r.URL.Query().Get("field")
+
+		values, err := store.DistinctValues(field, 90*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		rows := make([]map[string]string, 0, len(values))
+		for _, v := range values {
+			rows = append(rows, map[string]string{"value": v})
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+
+		json.NewEncoder(w).Encode(map[string]any{
+			"count":  len(rows),
+			"values": rows,
+		})
+	})
+
+	// Fleet summary stats: connection and remote-peer counts computed
+	// server-side. ?host=<name> scopes them to one host.
+	mux.HandleFunc("GET /api/v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		host := r.URL.Query().Get("host")
+
+		if fleetWide(host) {
+			host = ""
+		}
+
+		stats := store.Stats(host, 90*time.Second)
+
+		w.Header().Set("Content-Type", "application/json")
+
+		json.NewEncoder(w).Encode(stats)
 	})
 
 	mux.HandleFunc("GET /api/v1/hosts", func(w http.ResponseWriter, r *http.Request) {

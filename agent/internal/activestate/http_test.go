@@ -391,3 +391,224 @@ func TestGzipResponse(t *testing.T) {
 		t.Fatalf("expected 1 connection in plain body, got %d", plainResult.Count)
 	}
 }
+
+func TestDistinctEndpoint(t *testing.T) {
+	store := New()
+
+	handler, err := NewHTTPHandler(store, "test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	alpha := []Connection{
+		{ID: "a1", Hostname: "alpha", State: "ESTABLISHED", ProcessUser: "root"},
+		{ID: "a2", Hostname: "alpha", State: "ESTABLISHED", ProcessUser: "www-data"},
+		{ID: "a3", Hostname: "alpha", State: "ESTABLISHED", ProcessUser: "root"},
+		{ID: "a4", Hostname: "alpha", State: "ESTABLISHED", ProcessUser: ""},
+	}
+
+	beta := []Connection{
+		{ID: "b1", Hostname: "beta", State: "ESTABLISHED", ProcessUser: "postgres"},
+	}
+
+	stale := []Connection{
+		{ID: "s1", Hostname: "stale-host", State: "ESTABLISHED", ProcessUser: "ghost"},
+	}
+
+	if err := store.Reconcile("alpha", alpha); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Reconcile("beta", beta); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Reconcile("stale-host", stale); err != nil {
+		t.Fatal(err)
+	}
+
+	store.mu.Lock()
+	store.lastSync["stale-host"] = time.Now().Add(-2 * time.Minute)
+	store.mu.Unlock()
+
+	get := func(query string) (int, []string, int) {
+		req := httptest.NewRequest("GET", "/api/v1/distinct"+query, nil)
+		req.Header.Set("Authorization", "Bearer test-secret")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var result struct {
+			Count  int `json:"count"`
+			Values []struct {
+				Value string `json:"value"`
+			} `json:"values"`
+		}
+
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+
+		values := make([]string, 0, len(result.Values))
+		for _, v := range result.Values {
+			values = append(values, v.Value)
+		}
+
+		return rec.Code, values, result.Count
+	}
+
+	_, values, count := get("?field=process_user")
+
+	expected := []string{"postgres", "root", "www-data"}
+
+	if count != len(expected) || len(values) != len(expected) {
+		t.Fatalf("expected %d distinct values, got count=%d values=%v", len(expected), count, values)
+	}
+
+	for i := range expected {
+		if values[i] != expected[i] {
+			t.Fatalf("expected %v, got %v", expected, values)
+		}
+	}
+
+	// Неизвестное поле — 400, а не пустой список.
+	bad := httptest.NewRequest("GET", "/api/v1/distinct?field=nope", nil)
+	bad.Header.Set("Authorization", "Bearer test-secret")
+
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, bad)
+
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field: expected 400, got %d", badRec.Code)
+	}
+
+	// Без токена — 401.
+	unauth := httptest.NewRequest("GET", "/api/v1/distinct?field=process_user", nil)
+
+	unauthRec := httptest.NewRecorder()
+	handler.ServeHTTP(unauthRec, unauth)
+
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401, got %d", unauthRec.Code)
+	}
+}
+
+func TestStatsEndpoint(t *testing.T) {
+	store := New()
+
+	handler, err := NewHTTPHandler(store, "test-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	alpha := []Connection{
+		{ID: "a1", Hostname: "alpha", State: "ESTABLISHED", DestIP: "10.0.0.2"},
+		{ID: "a2", Hostname: "alpha", State: "ESTABLISHED", DestIP: "10.0.0.2"},
+		{ID: "a3", Hostname: "alpha", State: "ESTABLISHED", DestIP: "10.0.0.3"},
+		{ID: "a4", Hostname: "alpha", State: "ESTABLISHED", DestIP: "127.0.0.1"},
+		{ID: "a5", Hostname: "alpha", State: "ESTABLISHED", DestIP: "::1"},
+		{ID: "a6", Hostname: "alpha", State: "ESTABLISHED", DestIP: "0.0.0.0"},
+		{ID: "a7", Hostname: "alpha", State: "ESTABLISHED", DestIP: "::"},
+		{ID: "a8", Hostname: "alpha", State: "ESTABLISHED", DestIP: ""},
+	}
+
+	beta := []Connection{
+		{ID: "b1", Hostname: "beta", State: "ESTABLISHED", DestIP: "10.0.0.2"},
+	}
+
+	if err := store.Reconcile("alpha", alpha); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Reconcile("beta", beta); err != nil {
+		t.Fatal(err)
+	}
+
+	stats := func(query string) FleetStats {
+		req := httptest.NewRequest("GET", "/api/v1/stats"+query, nil)
+		req.Header.Set("Authorization", "Bearer test-secret")
+
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+
+		var result FleetStats
+
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+
+		return result
+	}
+
+	// Весь флот: петли и unspecified-адреса не считаются пирами,
+	// 10.0.0.2 у двух хостов — один distinct-пир (как в старом JSONata).
+	if got := stats(""); got.Hosts != 2 || got.ActiveConnections != 9 || got.RemoteIPs != 2 {
+		t.Fatalf("fleet stats: %+v", got)
+	}
+
+	// Один хост.
+	if got := stats("?host=alpha"); got.Hosts != 1 || got.ActiveConnections != 8 || got.RemoteIPs != 2 {
+		t.Fatalf("alpha stats: %+v", got)
+	}
+
+	if got := stats("?host=beta"); got.Hosts != 1 || got.ActiveConnections != 1 || got.RemoteIPs != 1 {
+		t.Fatalf("beta stats: %+v", got)
+	}
+
+	// Значения «все хосты» из Grafana: All и allValue-регэксп.
+	for _, fleetValue := range []string{"?host=All", "?host=.*"} {
+		if got := stats(fleetValue); got.Hosts != 2 || got.ActiveConnections != 9 {
+			t.Fatalf("%s must be fleet-wide: %+v", fleetValue, got)
+		}
+	}
+}
+
+func TestHostStatusesActiveProcesses(t *testing.T) {
+	store := New()
+
+	fresh := []Connection{
+		{ID: "f1", Hostname: "fresh", State: "ESTABLISHED", Process: "zabbix"},
+		{ID: "f2", Hostname: "fresh", State: "ESTABLISHED", Process: "postgres"},
+		{ID: "f3", Hostname: "fresh", State: "ESTABLISHED", Process: "postgres"},
+		{ID: "f4", Hostname: "fresh", State: "ESTABLISHED", Process: ""},
+	}
+
+	stale := []Connection{
+		{ID: "s1", Hostname: "gone", State: "ESTABLISHED", Process: "ghost"},
+	}
+
+	if err := store.Reconcile("fresh", fresh); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Reconcile("gone", stale); err != nil {
+		t.Fatal(err)
+	}
+
+	store.mu.Lock()
+	store.lastSync["gone"] = time.Now().Add(-2 * time.Minute)
+	store.mu.Unlock()
+
+	statuses := store.HostStatuses(90 * time.Second)
+
+	byHost := make(map[string]HostStatus)
+	for _, status := range statuses {
+		byHost[status.Hostname] = status
+	}
+
+	if got := byHost["fresh"].ActiveProcesses; got != "postgres, zabbix" {
+		t.Fatalf("fresh host processes: %q", got)
+	}
+
+	if got := byHost["gone"].ActiveProcesses; got != "" {
+		t.Fatalf("stale host must have no processes, got %q", got)
+	}
+}
